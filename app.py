@@ -111,7 +111,9 @@ class PDFApp(QMainWindow):
             img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
             icon = QPixmap.fromImage(img)
 
-            item = QListWidgetItem(str(i))  # store index
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, i)  # 🔥 store real index
+            item.setText(str(i + 1))
             item.setIcon(QIcon(icon))
 
             self.thumbnail_list.addItem(item)
@@ -120,7 +122,8 @@ class PDFApp(QMainWindow):
 
     def change_page(self, index):
         if index >= 0 and self.doc:
-            self.page_index = index
+            item = self.thumbnail_list.item(index)
+            self.page_index = item.data(Qt.ItemDataRole.UserRole)
             self.show_page()
 
     def reorder_pages(self, parent, start, end, destination, row):
@@ -129,18 +132,21 @@ class PDFApp(QMainWindow):
 
         new_doc = fitz.open()
 
-        # 🔥 Get actual order from UI
+        # 🔥 Read order from UI safely
         order = []
         for i in range(self.thumbnail_list.count()):
             item = self.thumbnail_list.item(i)
-            order.append(int(item.text()))
+            order.append(item.data(Qt.ItemDataRole.UserRole))
 
-        # Rebuild in new order
+        # 🔥 Build new document in that order
         for i in order:
             new_doc.insert_pdf(self.doc, from_page=i, to_page=i)
 
         self.doc = new_doc
-        self.page_index = row
+
+        # 🔥 FIX page index safely
+        self.page_index = min(self.page_index, len(self.doc) - 1)
+
         self.show_page()
         self.load_thumbnails()
 
