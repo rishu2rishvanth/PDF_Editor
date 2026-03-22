@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QFileDialog,
     QToolBar, QGraphicsView, QGraphicsScene,
     QListWidget, QListWidgetItem, QHBoxLayout, QWidget,
-    QMessageBox
+    QMessageBox, QDialog, QVBoxLayout, QPushButton
 )
 from PyQt6.QtGui import QPixmap, QImage, QAction, QIcon
 from PyQt6.QtCore import Qt, QSize
@@ -14,13 +14,54 @@ from PyQt6.QtCore import Qt, QSize
 from pdf.rotate import rotate_page
 from ui.crop_tool import CropTool
 from core.undo_manager import UndoManager
+from core.compress import compress_pdf
+from core.merge import merge_pdfs
+from core.split import split_pdf, split_pdf_ranges
 
+class MergeDialog(QDialog):
+    def __init__(self, files):
+        super().__init__()
+        self.setWindowTitle("Reorder PDFs for Merge")
+        self.resize(400, 500)
+
+        self.files = files
+
+        layout = QVBoxLayout(self)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+
+        # Load files
+        for f in files:
+            item = QListWidgetItem(os.path.basename(f))
+            item.setData(Qt.ItemDataRole.UserRole, f)  # 🔥 store full path
+            self.list_widget.addItem(item)
+
+        layout.addWidget(self.list_widget)
+
+        # Buttons
+        merge_btn = QPushButton("Merge")
+        cancel_btn = QPushButton("Cancel")
+
+        merge_btn.clicked.connect(self.accept)
+        cancel_btn.clicked.connect(self.reject)
+
+        layout.addWidget(merge_btn)
+        layout.addWidget(cancel_btn)
+
+    def get_ordered_files(self):
+        return [
+            self.list_widget.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(self.list_widget.count())
+        ]
 
 class PDFApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("PDF Editor")
         self.resize(900, 700)
+        self.current_scale = 1.0
+        self.fit_mode = False
 
         self.doc = None
         self.page_index = 0
@@ -66,29 +107,54 @@ class PDFApp(QMainWindow):
         self.addToolBar(toolbar)
 
         open_action = QAction("📂", self)
+        open_action.setToolTip("Open PDF")
         rotate_action = QAction("⟳", self)
+        rotate_action.setToolTip("Rotate Page")
         rotate_all_action = QAction("⟳⟳", self)
+        rotate_all_action.setToolTip("Rotate All")
         reset_rotation_action = QAction("↺", self)
+        reset_rotation_action.setToolTip("Reset Rotation")
 
         zoom_in_action = QAction("＋", self)
+        zoom_in_action.setToolTip("Zoom In")
         zoom_out_action = QAction("－", self)
+        zoom_out_action.setToolTip("Zoom Out")
         fit_width_action = QAction("↔", self)
+        fit_width_action.setToolTip("Fit to Width")
 
         crop_action = QAction("✂", self)
         self.crop_action = crop_action  # ✅ FIXED
+        crop_action.setToolTip("Crop Page")
 
         apply_crop_action = QAction("✔", self)
+        apply_crop_action.setToolTip("Confirm Crop")
 
         save_action = QAction("💾", self)
         save_as_action = QAction("💾+", self)
+        save_as_action.setToolTip("Save as")
         save_action.setVisible(False)
 
         delete_action = QAction("🗑", self)
+        delete_action.setToolTip("Delete")
         undo_action = QAction("↶", self)
+        undo_action.setToolTip("Undo")
         redo_action = QAction("↷", self)
+        redo_action.setToolTip("Redo")
 
         undo_action.setShortcut("Ctrl+Z")
         redo_action.setShortcut("Ctrl+Y")
+
+        compress_action = QAction("🗜", self)
+        compress_action.setToolTip("Compress PDF")
+
+        merge_action = QAction("🔗", self)
+        merge_action.setToolTip("Merge PDFs")
+
+        split_action = QAction("✂📄", self)
+        split_action.setToolTip("Split PDF")
+
+        move_action = QAction("⇄#", self)
+        move_action.setToolTip("Move to Page Number")
 
         toolbar.addActions([
             open_action,
@@ -97,7 +163,8 @@ class PDFApp(QMainWindow):
             crop_action, apply_crop_action,
             save_action, save_as_action,
             delete_action,
-            undo_action, redo_action
+            undo_action, redo_action, compress_action, merge_action,
+            split_action, move_action
         ])
 
         # Connections
@@ -120,6 +187,11 @@ class PDFApp(QMainWindow):
         undo_action.triggered.connect(self.undo)
         redo_action.triggered.connect(self.redo)
 
+        compress_action.triggered.connect(self.compress_mode)
+        merge_action.triggered.connect(self.merge_mode)
+        split_action.triggered.connect(self.split_mode)
+        move_action.triggered.connect(self.move_to_position)
+
     # ---------- THUMBNAILS ----------
     def load_thumbnails(self):
         self.thumbnail_list.clear()
@@ -134,8 +206,10 @@ class PDFApp(QMainWindow):
             icon = QPixmap.fromImage(img)
 
             item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, i)
-            item.setText(str(i + 1))
+            item.setData(Qt.ItemDataRole.UserRole, i)  # current index
+            item.setData(Qt.ItemDataRole.UserRole + 1, i + 1)  # 🔥 original page number
+
+            item.setText(f"{ i+1 }")
             item.setIcon(QIcon(icon))
 
             self.thumbnail_list.addItem(item)
@@ -155,14 +229,25 @@ class PDFApp(QMainWindow):
         self._reordering = True
 
         new_doc = fitz.open()
-        order = [self.thumbnail_list.item(i).data(Qt.ItemDataRole.UserRole)
-                 for i in range(self.thumbnail_list.count())]
+        order = []
+        original_numbers = []
+
+        for i in range(self.thumbnail_list.count()):
+            item = self.thumbnail_list.item(i)
+            order.append(item.data(Qt.ItemDataRole.UserRole))
+            original_numbers.append(item.data(Qt.ItemDataRole.UserRole + 1))
 
         for i in order:
             new_doc.insert_pdf(self.doc, from_page=i, to_page=i)
 
         self.undo_manager.push(self.doc)
         self.doc = new_doc
+
+        for i in range(self.thumbnail_list.count()):
+            item = self.thumbnail_list.item(i)
+            item.setData(Qt.ItemDataRole.UserRole, order[i])
+            item.setData(Qt.ItemDataRole.UserRole + 1, original_numbers[i])
+            item.setText(f"P{original_numbers[i]}")
 
         self.page_index = min(self.page_index, len(self.doc) - 1)
 
@@ -185,8 +270,6 @@ class PDFApp(QMainWindow):
         if not self.doc:
             return
 
-        self.view.resetTransform()
-
         page = self.doc[self.page_index]
         pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
 
@@ -196,7 +279,15 @@ class PDFApp(QMainWindow):
         self.scene.clear()
         self.pixmap_item = self.scene.addPixmap(pixmap)
 
-        # ✅ Enable/disable crop dynamically
+        # 🔥 Apply view state
+        if self.fit_mode:
+            self.view.fitInView(self.pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
+        else:
+            self.view.setTransform(
+                self.view.transform().fromScale(self.current_scale, self.current_scale)
+            )
+
+        # crop enable/disable
         self.crop_action.setEnabled(page.rotation == 0)
 
     # ---------- TOOLS ----------
@@ -232,15 +323,20 @@ class PDFApp(QMainWindow):
         self.load_thumbnails()
 
     def zoom_in(self):
+        self.fit_mode = False
+        self.current_scale *= 1.2
         self.view.scale(1.2, 1.2)
 
     def zoom_out(self):
+        self.fit_mode = False
+        self.current_scale /= 1.2
         self.view.scale(1/1.2, 1/1.2)
 
     def fit_to_width(self):
         if self.doc:
+            self.fit_mode = True
             self.view.fitInView(self.pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
-
+            
     def enable_crop_mode(self):
         if not self.doc:
             return
@@ -370,6 +466,161 @@ class PDFApp(QMainWindow):
             self.show_page()
             self.load_thumbnails()
 
+    def compress_mode(self):
+        if not self.file_path:
+            return
+
+        output_path, _ = QFileDialog.getSaveFileName(
+            self, "Save Compressed PDF", "", "PDF Files (*.pdf)"
+        )
+
+        if output_path:
+            compress_pdf(self.file_path, output_path)
+            QMessageBox.information(self, "Done", "PDF Compressed Successfully")
+
+    def merge_mode(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Select PDFs to Merge", "", "PDF Files (*.pdf)"
+        )
+
+        if not files:
+            return
+
+        # 🔥 Open reorder dialog
+        dialog = MergeDialog(files)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        ordered_files = dialog.get_ordered_files()
+
+        output_path, _ = QFileDialog.getSaveFileName(
+            self, "Save Merged PDF", "", "PDF Files (*.pdf)"
+        )
+
+        if output_path:
+            merge_pdfs(ordered_files, output_path)
+            QMessageBox.information(self, "Done", "PDFs Merged Successfully")
+
+    def split_mode(self):
+        if not self.file_path:
+            return
+
+        from PyQt6.QtWidgets import QInputDialog
+
+        # 🔥 Ask for range
+        text, ok = QInputDialog.getText(
+            self,
+            "Split PDF",
+            "Enter page ranges (e.g. 1-3,5,7-9)\nLeave empty for all pages:"
+        )
+
+        if not ok:
+            return
+
+        folder = QFileDialog.getExistingDirectory(self, "Select Output Folder")
+
+        if not folder:
+            return
+
+        # 🔥 Failsafe: empty = split all pages
+        if text.strip() == "":
+            split_pdf(self.file_path, folder)
+            QMessageBox.information(self, "Done", "All pages split successfully")
+            return
+
+        # 🔥 Parse ranges
+        try:
+            ranges = []
+            parts = text.split(",")
+
+            for part in parts:
+                part = part.strip()
+
+                if "-" in part:
+                    nums = part.split("-")
+                    if len(nums) != 2:
+                        raise ValueError
+
+                    start = int(nums[0].strip())
+                    end = int(nums[1].strip())
+
+                    if start > end:
+                        start, end = end, start
+
+                    ranges.append((start-1, end-1))
+
+                else:
+                    p = int(part)
+                    ranges.append((p-1, p-1))
+
+        except:
+            QMessageBox.warning(self, "Error", "Invalid range format")
+            return
+
+        split_pdf_ranges(self.file_path, folder, ranges)
+
+        QMessageBox.information(self, "Done", "Selected pages split successfully")
+
+    def move_to_position(self):
+        if not self.doc:
+            return
+
+        from PyQt6.QtWidgets import QInputDialog
+
+        items = self.thumbnail_list.selectedItems()
+        if not items:
+            QMessageBox.warning(self, "Error", "Select pages first")
+            return
+
+        target, ok = QInputDialog.getInt(
+            self,
+            "Move Pages",
+            "Move selected pages BEFORE page number:",
+            min=1,
+            max=self.thumbnail_list.count()
+        )
+
+        if not ok:
+            return
+
+        target -= 1  # zero-based
+
+        self.undo_manager.push(self.doc)
+
+        # Get selected indices
+        selected = sorted(
+            [self.thumbnail_list.row(item) for item in items]
+        )
+
+        # Extract order
+        all_items = [
+            self.thumbnail_list.item(i)
+            for i in range(self.thumbnail_list.count())
+        ]
+
+        selected_items = [all_items[i] for i in selected]
+
+        # Remove selected
+        remaining = [item for i, item in enumerate(all_items) if i not in selected]
+
+        # Insert at new position
+        for i, item in enumerate(selected_items):
+            remaining.insert(target + i, item)
+
+        # Build new order
+        new_order = [item.data(Qt.ItemDataRole.UserRole) for item in remaining]
+
+        new_doc = fitz.open()
+        for i in new_order:
+            new_doc.insert_pdf(self.doc, from_page=i, to_page=i)
+
+        self.doc = new_doc
+
+        self.page_index = min(target, len(self.doc)-1)
+
+        self.show_page()
+        self.load_thumbnails()
 
 app = QApplication(sys.argv)
 window = PDFApp()
