@@ -134,7 +134,9 @@ class PDFApp(QMainWindow):
         if not rect or not self.doc:
             return
 
-        src_page = self.doc[self.page_index]
+        src_doc = self.doc
+        page_index = self.page_index
+        src_page = src_doc[page_index]
         pdf_rect = src_page.rect
 
         pixmap_rect = self.pixmap_item.boundingRect()
@@ -148,7 +150,7 @@ class PDFApp(QMainWindow):
         x0, x1 = sorted([x0, x1])
         y0, y1 = sorted([y0, y1])
 
-        # Clamp strictly
+        # Clamp
         x0 = max(0, min(x0, pixmap_rect.width()))
         y0 = max(0, min(y0, pixmap_rect.height()))
         x1 = max(0, min(x1, pixmap_rect.width()))
@@ -157,7 +159,7 @@ class PDFApp(QMainWindow):
         if x1 <= x0 or y1 <= y0:
             return
 
-        # Convert to PDF coords
+        # 🔹 Convert to PDF coords
         scale_x = pdf_rect.width / pixmap_rect.width()
         scale_y = pdf_rect.height / pixmap_rect.height()
 
@@ -168,22 +170,29 @@ class PDFApp(QMainWindow):
             y1 * scale_y
         )
 
-        # 🔥 Perfect crop (NO distortion)
+        # 🔥 Create new document
         new_doc = fitz.open()
-        new_page = new_doc.new_page(
-            width=crop_rect.width,
-            height=crop_rect.height
-        )
 
-        new_page.show_pdf_page(
-            fitz.Rect(0, 0, crop_rect.width, crop_rect.height),
-            self.doc,
-            self.page_index,
-            clip=crop_rect
-        )
+        for i in range(len(src_doc)):
+            if i == page_index:
+                # 🔥 Replace cropped page
+                new_page = new_doc.new_page(
+                    width=crop_rect.width,
+                    height=crop_rect.height
+                )
 
+                new_page.show_pdf_page(
+                    fitz.Rect(0, 0, crop_rect.width, crop_rect.height),
+                    src_doc,
+                    i,
+                    clip=crop_rect
+                )
+            else:
+                # 🔥 Copy other pages unchanged
+                new_doc.insert_pdf(src_doc, from_page=i, to_page=i)
+
+        # Replace document
         self.doc = new_doc
-        self.page_index = 0
         self.show_page()
 
     def save_pdf(self):
