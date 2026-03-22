@@ -4,14 +4,15 @@ import os
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QFileDialog,
-    QToolBar, QGraphicsView, QGraphicsScene
+    QToolBar, QGraphicsView, QGraphicsScene,
+    QListWidget, QListWidgetItem, QHBoxLayout, QWidget
 )
 from PyQt6.QtGui import QPixmap, QImage, QAction
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QSize
 
 from pdf.rotate import rotate_page
 from ui.crop_tool import CropTool
-
+from PyQt6.QtGui import QIcon
 
 class PDFApp(QMainWindow):
     def __init__(self):
@@ -23,7 +24,27 @@ class PDFApp(QMainWindow):
         self.view = QGraphicsView()
         self.scene = QGraphicsScene()
         self.view.setScene(self.scene)
-        self.setCentralWidget(self.view)
+
+        # 🔹 Layout with thumbnails
+        container = QWidget()
+        layout = QHBoxLayout(container)
+
+        self.thumbnail_list = QListWidget()
+        self.thumbnail_list.setFixedWidth(150)
+        self.thumbnail_list.setIconSize(QSize(120, 160))
+
+        layout.addWidget(self.thumbnail_list)
+        layout.addWidget(self.view)
+
+        self.setCentralWidget(container)
+
+        # Enable drag reorder
+        self.thumbnail_list.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        self.thumbnail_list.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+        # 🔥 Connect navigation + reorder
+        self.thumbnail_list.currentRowChanged.connect(self.change_page)
+        self.thumbnail_list.model().rowsMoved.connect(self.reorder_pages)
 
         # 🔹 Crop tool
         self.crop_tool = CropTool(self.view, self.scene)
@@ -45,18 +66,7 @@ class PDFApp(QMainWindow):
         crop_action = QAction("✂", self)
         apply_crop_action = QAction("✔", self)
         save_action = QAction("💾", self)
-        save_action.setToolTip("Save")
-
         save_as_action = QAction("💾+", self)
-        save_as_action.setToolTip("Save As")
-
-        open_action.setToolTip("Open PDF")
-        rotate_action.setToolTip("Rotate Page")
-        zoom_in_action.setToolTip("Zoom In")
-        zoom_out_action.setToolTip("Zoom Out")
-        fit_width_action.setToolTip("Fit Width")
-        crop_action.setToolTip("Crop")
-        apply_crop_action.setToolTip("Apply Crop")
 
         toolbar.addAction(open_action)
         toolbar.addAction(rotate_action)
@@ -85,23 +95,73 @@ class PDFApp(QMainWindow):
         self.page_index = 0
         self.file_path = None
 
+    # -------------------------
+    # 📑 THUMBNAILS
+    # -------------------------
+    def load_thumbnails(self):
+        self.thumbnail_list.clear()
+
+        if not self.doc:
+            return
+
+        for i in range(len(self.doc)):
+            page = self.doc[i]
+            pix = page.get_pixmap(matrix=fitz.Matrix(0.2, 0.2))
+
+            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
+            icon = QPixmap.fromImage(img)
+
+            item = QListWidgetItem(str(i))  # store index
+            item.setIcon(QIcon(icon))
+
+            self.thumbnail_list.addItem(item)
+
+        self.thumbnail_list.setCurrentRow(self.page_index)
+
+    def change_page(self, index):
+        if index >= 0 and self.doc:
+            self.page_index = index
+            self.show_page()
+
+    def reorder_pages(self, parent, start, end, destination, row):
+        if not self.doc:
+            return
+
+        new_doc = fitz.open()
+
+        # 🔥 Get actual order from UI
+        order = []
+        for i in range(self.thumbnail_list.count()):
+            item = self.thumbnail_list.item(i)
+            order.append(int(item.text()))
+
+        # Rebuild in new order
+        for i in order:
+            new_doc.insert_pdf(self.doc, from_page=i, to_page=i)
+
+        self.doc = new_doc
+        self.page_index = row
+        self.show_page()
+        self.load_thumbnails()
+
+    # -------------------------
+    # 📂 FILE
+    # -------------------------
     def open_pdf(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Open PDF", "", "PDF Files (*.pdf)")
         if file_path:
             self.doc = fitz.open(file_path)
+            self.file_path = file_path
             self.page_index = 0
             self.show_page()
-            self.file_path = file_path
+            self.load_thumbnails()
 
     def show_page(self):
         if not self.doc:
             return
 
         page = self.doc[self.page_index]
-
-        # 🔥 FIXED render (NO zoom distortion)
-        matrix = fitz.Matrix(2, 2)
-        pix = page.get_pixmap(matrix=matrix)
+        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
 
         img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
         pixmap = QPixmap.fromImage(img)
@@ -109,11 +169,13 @@ class PDFApp(QMainWindow):
         self.scene.clear()
         self.pixmap_item = self.scene.addPixmap(pixmap)
 
+    # -------------------------
+    # 🔄 TOOLS
+    # -------------------------
     def rotate_current_page(self):
-        if not self.doc:
-            return
         rotate_page(self.doc, self.page_index, 90)
         self.show_page()
+        self.load_thumbnails()
 
     def zoom_in(self):
         self.view.scale(1.2, 1.2)
@@ -131,7 +193,7 @@ class PDFApp(QMainWindow):
 
     def apply_crop(self):
         rect = self.crop_tool.get_rect()
-        if not rect or not self.doc:
+        if not rect:
             return
 
         src_doc = self.doc
@@ -175,11 +237,7 @@ class PDFApp(QMainWindow):
 
         for i in range(len(src_doc)):
             if i == page_index:
-                # 🔥 Replace cropped page
-                new_page = new_doc.new_page(
-                    width=crop_rect.width,
-                    height=crop_rect.height
-                )
+                new_page = new_doc.new_page(width=crop_rect.width, height=crop_rect.height)
 
                 new_page.show_pdf_page(
                     fitz.Rect(0, 0, crop_rect.width, crop_rect.height),
@@ -194,7 +252,11 @@ class PDFApp(QMainWindow):
         # Replace document
         self.doc = new_doc
         self.show_page()
+        self.load_thumbnails()
 
+    # -------------------------
+    # 💾 SAVE
+    # -------------------------
     def save_pdf(self):
         if not self.doc or not self.file_path:
             return
@@ -207,31 +269,18 @@ class PDFApp(QMainWindow):
 
             # 🔥 Replace original safely
             os.replace(temp_path, self.file_path)
-
-            print("Saved successfully")
-
         except Exception as e:
             print("Save failed:", e)
-
-            # Cleanup temp if exists
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
 
     def save_as_pdf(self):
         if not self.doc:
             return
 
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "Save PDF As", "", "PDF Files (*.pdf)"
-        )
+        file_path, _ = QFileDialog.getSaveFileName(self, "Save PDF As", "", "PDF Files (*.pdf)")
 
         if file_path:
-            try:
-                self.doc.save(file_path)
-                self.file_path = file_path
-                print("Saved as:", file_path)
-            except Exception as e:
-                print("Save failed:", e)
+            self.doc.save(file_path)
+            self.file_path = file_path
 
 
 app = QApplication(sys.argv)
