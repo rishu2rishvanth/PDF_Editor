@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
     QListWidget, QListWidgetItem, QHBoxLayout, QWidget,
     QMessageBox, QDialog, QVBoxLayout, QPushButton
 )
-from PyQt6.QtGui import QPixmap, QImage, QAction, QIcon
+from PyQt6.QtGui import QPixmap, QImage, QAction, QIcon, QTransform
 from PyQt6.QtCore import Qt, QSize
 
 from pdf.rotate import rotate_page
@@ -17,6 +17,39 @@ from core.undo_manager import UndoManager
 from core.compress import compress_pdf
 from core.merge import merge_pdfs
 from core.split import split_pdf, split_pdf_ranges
+
+class ImageToPDFDialog(QDialog):
+    def __init__(self, files):
+        super().__init__()
+        self.setWindowTitle("Reorder Images")
+        self.resize(400, 500)
+
+        layout = QVBoxLayout(self)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+
+        for i, f in enumerate(files):
+            item = QListWidgetItem(f"{i+1}. {os.path.basename(f)}")
+            item.setData(Qt.ItemDataRole.UserRole, f)
+            self.list_widget.addItem(item)
+
+        layout.addWidget(self.list_widget)
+
+        btn_ok = QPushButton("Create PDF")
+        btn_cancel = QPushButton("Cancel")
+
+        btn_ok.clicked.connect(self.accept)
+        btn_cancel.clicked.connect(self.reject)
+
+        layout.addWidget(btn_ok)
+        layout.addWidget(btn_cancel)
+
+    def get_files(self):
+        return [
+            self.list_widget.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(self.list_widget.count())
+        ]
 
 class MergeDialog(QDialog):
     def __init__(self, files):
@@ -33,7 +66,7 @@ class MergeDialog(QDialog):
 
         # Load files
         for f in files:
-            item = QListWidgetItem(os.path.basename(f))
+            item = QListWidgetItem(f"{i+1}. {os.path.basename(f)}")
             item.setData(Qt.ItemDataRole.UserRole, f)  # 🔥 store full path
             self.list_widget.addItem(item)
 
@@ -156,6 +189,9 @@ class PDFApp(QMainWindow):
         move_action = QAction("⇄#", self)
         move_action.setToolTip("Move to Page Number")
 
+        image_to_pdf_action = QAction("🖼➡📄", self)
+        image_to_pdf_action.setToolTip("Images to PDF")
+
         toolbar.addActions([
             open_action,
             rotate_action, rotate_all_action, reset_rotation_action,
@@ -164,7 +200,7 @@ class PDFApp(QMainWindow):
             save_action, save_as_action,
             delete_action,
             undo_action, redo_action, compress_action, merge_action,
-            split_action, move_action
+            split_action, move_action, image_to_pdf_action
         ])
 
         # Connections
@@ -191,6 +227,8 @@ class PDFApp(QMainWindow):
         merge_action.triggered.connect(self.merge_mode)
         split_action.triggered.connect(self.split_mode)
         move_action.triggered.connect(self.move_to_position)
+        
+        image_to_pdf_action.triggered.connect(self.images_to_pdf_mode)
 
     # ---------- THUMBNAILS ----------
     def load_thumbnails(self):
@@ -209,7 +247,7 @@ class PDFApp(QMainWindow):
             item.setData(Qt.ItemDataRole.UserRole, i)  # current index
             item.setData(Qt.ItemDataRole.UserRole + 1, i + 1)  # 🔥 original page number
 
-            item.setText(f"{ i+1 }")
+            item.setText(f"P{original_number[i]}")
             item.setIcon(QIcon(icon))
 
             self.thumbnail_list.addItem(item)
@@ -252,7 +290,6 @@ class PDFApp(QMainWindow):
         self.page_index = min(self.page_index, len(self.doc) - 1)
 
         self.show_page()
-        self.load_thumbnails()
 
         self._reordering = False
 
@@ -283,9 +320,7 @@ class PDFApp(QMainWindow):
         if self.fit_mode:
             self.view.fitInView(self.pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
         else:
-            self.view.setTransform(
-                self.view.transform().fromScale(self.current_scale, self.current_scale)
-            )
+            self.view.setTransform(QTransform().scale(self.current_scale, self.current_scale))
 
         # crop enable/disable
         self.crop_action.setEnabled(page.rotation == 0)
@@ -620,7 +655,54 @@ class PDFApp(QMainWindow):
         self.page_index = min(target, len(self.doc)-1)
 
         self.show_page()
-        self.load_thumbnails()
+
+    def images_to_pdf_mode(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select Images",
+            "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp)"
+        )
+
+        if not files:
+            return
+
+        dialog = ImageToPDFDialog(files)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        ordered_files = dialog.get_files()
+
+        output_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save PDF",
+            "",
+            "PDF Files (*.pdf)"
+        )
+
+        if not output_path:
+            return
+
+        self.create_pdf_from_images(ordered_files, output_path)
+
+        QMessageBox.information(self, "Done", "PDF created successfully")
+
+    def create_pdf_from_images(self, image_files, output_path):
+        doc = fitz.open()
+
+        for img_path in image_files:
+            pix = fitz.Pixmap(img_path)
+            rect = fitz.Rect(0, 0, pix.width, pix.height)
+
+            pdf_page = doc.new_page(width=rect.width, height=rect.height)
+
+            pdf_page.insert_image(rect, filename=img_path)
+
+            img.close()
+
+        doc.save(output_path)
+        doc.close()
 
 app = QApplication(sys.argv)
 window = PDFApp()
