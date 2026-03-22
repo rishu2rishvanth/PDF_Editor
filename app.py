@@ -305,12 +305,53 @@ class PDFApp(QMainWindow):
     # ---------- FILE ----------
     def open_pdf(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open PDF", "", "PDF Files (*.pdf)")
-        if path:
-            self.doc = fitz.open(path)
-            self.file_path = path
-            self.page_index = 0
-            self.show_page()
-            self.load_thumbnails()
+        if not path:
+            return
+
+        # 🔥 STEP 1: File size check (fast)
+        file_size_mb = os.path.getsize(path) / (1024 * 1024)
+
+        MAX_SIZE_MB = 10   # 👉 adjust if needed
+
+        if file_size_mb > MAX_SIZE_MB:
+            QMessageBox.warning(
+                self,
+                "File Too Large",
+                f"File size is {file_size_mb:.1f} MB.\n\n"
+                f"Limit is {MAX_SIZE_MB} MB.\n\n"
+                "Please use a smaller file or compress it first."
+            )
+            return
+
+        # 🔥 STEP 2: Open temporarily to check pages
+        try:
+            temp_doc = fitz.open(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to open PDF:\n{e}")
+            return
+
+        page_count = len(temp_doc)
+
+        MAX_PAGES = 500   # 👉 adjust based on your system
+
+        if page_count > MAX_PAGES:
+            temp_doc.close()
+            QMessageBox.warning(
+                self,
+                "Too Many Pages",
+                f"This PDF has {page_count} pages.\n\n"
+                f"Limit is {MAX_PAGES} pages.\n\n"
+                "Split the PDF before opening."
+            )
+            return
+
+        # 🔥 STEP 3: Safe to load
+        self.doc = temp_doc
+        self.file_path = path
+        self.page_index = 0
+
+        self.show_page()
+        self.load_thumbnails()
 
     def show_page(self):
         if not self.doc:
