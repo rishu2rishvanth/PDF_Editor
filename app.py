@@ -65,9 +65,9 @@ class MergeDialog(QDialog):
         self.list_widget.setDragDropMode(QListWidget.DragDropMode.InternalMove)
 
         # Load files
-        for f in files:
+        for i, f in enumerate(files):
             item = QListWidgetItem(f"{i+1}. {os.path.basename(f)}")
-            item.setData(Qt.ItemDataRole.UserRole, f)  # 🔥 store full path
+            item.setData(Qt.ItemDataRole.UserRole, f)
             self.list_widget.addItem(item)
 
         layout.addWidget(self.list_widget)
@@ -111,7 +111,7 @@ class PDFApp(QMainWindow):
         layout = QHBoxLayout(container)
 
         self.thumbnail_list = QListWidget()
-        self.thumbnail_list.setFixedWidth(150)
+        self.thumbnail_list.setFixedWidth(200)
         self.thumbnail_list.setIconSize(QSize(120, 160))
         self.thumbnail_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
 
@@ -244,10 +244,14 @@ class PDFApp(QMainWindow):
             icon = QPixmap.fromImage(img)
 
             item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, i)  # current index
-            item.setData(Qt.ItemDataRole.UserRole + 1, i + 1)  # 🔥 original page number
 
-            item.setText(f"P{original_number[i]}")
+            # 🔥 Backend index
+            item.setData(Qt.ItemDataRole.UserRole, i)
+
+            # 🔥 STATIC NUMBER (fixed identity)
+            item.setData(Qt.ItemDataRole.UserRole + 1, i + 1)
+
+            item.setText(f"P{i+1}")
             item.setIcon(QIcon(icon))
 
             self.thumbnail_list.addItem(item)
@@ -266,7 +270,9 @@ class PDFApp(QMainWindow):
 
         self._reordering = True
 
-        new_doc = fitz.open()
+        # 🔥 Push BEFORE making any change
+        self.undo_manager.push(self.doc)
+
         order = []
         original_numbers = []
 
@@ -275,18 +281,21 @@ class PDFApp(QMainWindow):
             order.append(item.data(Qt.ItemDataRole.UserRole))
             original_numbers.append(item.data(Qt.ItemDataRole.UserRole + 1))
 
+        # Build new document
+        new_doc = fitz.open()
         for i in order:
             new_doc.insert_pdf(self.doc, from_page=i, to_page=i)
 
-        self.undo_manager.push(self.doc)
         self.doc = new_doc
 
+        # 🔥 Update thumbnail metadata (DO NOT recreate items)
         for i in range(self.thumbnail_list.count()):
             item = self.thumbnail_list.item(i)
-            item.setData(Qt.ItemDataRole.UserRole, order[i])
+            item.setData(Qt.ItemDataRole.UserRole, i)
             item.setData(Qt.ItemDataRole.UserRole + 1, original_numbers[i])
             item.setText(f"P{original_numbers[i]}")
 
+        # Fix current page index safely
         self.page_index = min(self.page_index, len(self.doc) - 1)
 
         self.show_page()
@@ -402,6 +411,7 @@ class PDFApp(QMainWindow):
 
         pixmap_rect = self.pixmap_item.boundingRect()
 
+        # Convert scene → PDF coordinates
         x0 = rect.x() - pixmap_rect.x()
         y0 = rect.y() - pixmap_rect.y()
         x1 = rect.right() - pixmap_rect.x()
@@ -410,6 +420,7 @@ class PDFApp(QMainWindow):
         x0, x1 = sorted([x0, x1])
         y0, y1 = sorted([y0, y1])
 
+        # Clamp to bounds
         x0 = max(0, min(x0, pixmap_rect.width()))
         y0 = max(0, min(y0, pixmap_rect.height()))
         x1 = max(0, min(x1, pixmap_rect.width()))
@@ -421,20 +432,54 @@ class PDFApp(QMainWindow):
         scale_x = pdf_rect.width / pixmap_rect.width()
         scale_y = pdf_rect.height / pixmap_rect.height()
 
-        crop_rect = fitz.Rect(x0*scale_x, y0*scale_y, x1*scale_x, y1*scale_y)
+        crop_rect = fitz.Rect(
+            x0 * scale_x,
+            y0 * scale_y,
+            x1 * scale_x,
+            y1 * scale_y
+        )
 
+        # 🔥 Preserve numbering BEFORE rebuild
+        items = [
+            self.thumbnail_list.item(i)
+            for i in range(self.thumbnail_list.count())
+        ]
+
+        numbers = [
+            item.data(Qt.ItemDataRole.UserRole + 1)
+            for item in items
+        ]
+
+        # Build new document
         new_doc = fitz.open()
 
         for i in range(len(src_doc)):
             if i == page_index:
-                new_page = new_doc.new_page(width=crop_rect.width, height=crop_rect.height)
-                new_page.show_pdf_page(new_page.rect, src_doc, i, clip=crop_rect)
+                new_page = new_doc.new_page(
+                    width=crop_rect.width,
+                    height=crop_rect.height
+                )
+                new_page.show_pdf_page(
+                    new_page.rect,
+                    src_doc,
+                    i,
+                    clip=crop_rect
+                )
             else:
                 new_doc.insert_pdf(src_doc, from_page=i, to_page=i)
 
         self.doc = new_doc
+
+        # 🔥 Restore numbering WITHOUT recreating thumbnails
+        for i, item in enumerate(items):
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            item.setData(Qt.ItemDataRole.UserRole + 1, numbers[i])
+            item.setText(f"P{numbers[i]}")
+
+        # Ensure page index stays valid
+        self.page_index = min(self.page_index, len(self.doc) - 1)
+
         self.show_page()
-        self.load_thumbnails()
 
     # ---------- SAVE ----------
     def save_pdf(self):
@@ -464,26 +509,70 @@ class PDFApp(QMainWindow):
 
         items = self.thumbnail_list.selectedItems()
         if not items:
+            QMessageBox.warning(self, "Error", "Select pages to delete")
             return
 
         self.undo_manager.push(self.doc)
 
-        indices = sorted([i.data(Qt.ItemDataRole.UserRole) for i in items], reverse=True)
+        # 🔥 STEP 1: Read UI state
+        all_items = [
+            self.thumbnail_list.item(i)
+            for i in range(self.thumbnail_list.count())
+        ]
 
-        new_doc = fitz.open()
-        for i in range(len(self.doc)):
-            if i not in indices:
-                new_doc.insert_pdf(self.doc, from_page=i, to_page=i)
+        selected_rows = sorted(self.thumbnail_list.row(item) for item in items)
 
-        if len(new_doc) == 0:
+        # Prevent deleting all pages
+        if len(selected_rows) == len(all_items):
+            QMessageBox.warning(self, "Error", "Cannot delete all pages")
             return
 
+        # 🔥 STEP 2: Remove selected items (reverse safe)
+        for row in reversed(selected_rows):
+            all_items.pop(row)
+
+        remaining = all_items
+
+        # 🔥 STEP 3: Rebuild UI (CRITICAL FIX)
+        self._reordering = True
+        self.thumbnail_list.blockSignals(True)
+
+        for _ in range(self.thumbnail_list.count()):
+            self.thumbnail_list.takeItem(0)
+
+        for item in remaining:
+            self.thumbnail_list.addItem(item)
+
+        self.thumbnail_list.blockSignals(False)
+        self._reordering = False
+
+        # 🔥 STEP 4: Capture backend order + static numbers
+        order = []
+        original_numbers = []
+
+        for item in remaining:
+            order.append(item.data(Qt.ItemDataRole.UserRole))
+            original_numbers.append(item.data(Qt.ItemDataRole.UserRole + 1))
+
+        # 🔥 STEP 5: Build new PDF
+        new_doc = fitz.open()
+        for i in order:
+            new_doc.insert_pdf(self.doc, from_page=i, to_page=i)
+
         self.doc = new_doc
-        self.page_index = min(self.page_index, len(self.doc)-1)
 
+        # 🔥 STEP 6: Update metadata
+        for i, item in enumerate(remaining):
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            item.setData(Qt.ItemDataRole.UserRole + 1, original_numbers[i])
+            item.setText(f"P{original_numbers[i]}")
+
+        # 🔥 STEP 7: Fix current page
+        self.page_index = max(0, min(self.page_index, len(self.doc) - 1))
+
+        # 🔥 STEP 8: Refresh view
         self.show_page()
-        self.load_thumbnails()
-
+        
     # ---------- UNDO/REDO ----------
     def undo(self):
         prev = self.undo_manager.undo(self.doc)
@@ -521,7 +610,6 @@ class PDFApp(QMainWindow):
         if not files:
             return
 
-        # 🔥 Open reorder dialog
         dialog = MergeDialog(files)
 
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -529,13 +617,24 @@ class PDFApp(QMainWindow):
 
         ordered_files = dialog.get_ordered_files()
 
+        # 🔥 Validate files
+        for f in ordered_files:
+            if not os.path.exists(f):
+                QMessageBox.warning(self, "Error", f"File not found:\n{f}")
+                return
+
         output_path, _ = QFileDialog.getSaveFileName(
             self, "Save Merged PDF", "", "PDF Files (*.pdf)"
         )
 
-        if output_path:
+        if not output_path:
+            return
+
+        try:
             merge_pdfs(ordered_files, output_path)
             QMessageBox.information(self, "Done", "PDFs Merged Successfully")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", str(e))
 
     def split_mode(self):
         if not self.file_path:
@@ -619,41 +718,69 @@ class PDFApp(QMainWindow):
         if not ok:
             return
 
-        target -= 1  # zero-based
+        target -= 1  # convert to 0-based
 
         self.undo_manager.push(self.doc)
 
-        # Get selected indices
-        selected = sorted(
-            [self.thumbnail_list.row(item) for item in items]
-        )
-
-        # Extract order
+        # 🔥 STEP 1: Read current UI state
         all_items = [
             self.thumbnail_list.item(i)
             for i in range(self.thumbnail_list.count())
         ]
 
-        selected_items = [all_items[i] for i in selected]
+        selected_rows = sorted(self.thumbnail_list.row(item) for item in items)
+        selected_items = [all_items[i] for i in selected_rows]
 
-        # Remove selected
-        remaining = [item for i, item in enumerate(all_items) if i not in selected]
+        # 🔥 STEP 2: Remove selected items safely (reverse order)
+        for row in reversed(selected_rows):
+            all_items.pop(row)
 
-        # Insert at new position
+        # 🔥 STEP 3: Insert at EXACT position (NO SHIFT LOGIC)
+        target = max(0, min(target, len(all_items)))
+
         for i, item in enumerate(selected_items):
-            remaining.insert(target + i, item)
+            all_items.insert(target + i, item)
 
-        # Build new order
-        new_order = [item.data(Qt.ItemDataRole.UserRole) for item in remaining]
+        remaining = all_items
 
+        # 🔥 STEP 4: Rebuild UI WITHOUT deleting items
+        self._reordering = True
+        self.thumbnail_list.blockSignals(True)
+
+        for _ in range(self.thumbnail_list.count()):
+            self.thumbnail_list.takeItem(0)
+
+        for item in remaining:
+            self.thumbnail_list.addItem(item)
+
+        self.thumbnail_list.blockSignals(False)
+        self._reordering = False
+
+        # 🔥 STEP 5: Capture backend order + static numbers
+        order = []
+        original_numbers = []
+
+        for item in remaining:
+            order.append(item.data(Qt.ItemDataRole.UserRole))
+            original_numbers.append(item.data(Qt.ItemDataRole.UserRole + 1))
+
+        # 🔥 STEP 6: Build new PDF
         new_doc = fitz.open()
-        for i in new_order:
+        for i in order:
             new_doc.insert_pdf(self.doc, from_page=i, to_page=i)
 
         self.doc = new_doc
 
-        self.page_index = min(target, len(self.doc)-1)
+        # 🔥 STEP 7: Update metadata (CRITICAL)
+        for i, item in enumerate(remaining):
+            item.setData(Qt.ItemDataRole.UserRole, i)  # backend index
+            item.setData(Qt.ItemDataRole.UserRole + 1, original_numbers[i])  # static number
+            item.setText(f"P{original_numbers[i]}")
 
+        # 🔥 STEP 8: Update current page
+        self.page_index = min(target, len(self.doc) - 1)
+
+        # 🔥 STEP 9: Refresh view
         self.show_page()
 
     def images_to_pdf_mode(self):
@@ -698,8 +825,6 @@ class PDFApp(QMainWindow):
             pdf_page = doc.new_page(width=rect.width, height=rect.height)
 
             pdf_page.insert_image(rect, filename=img_path)
-
-            img.close()
 
         doc.save(output_path)
         doc.close()
