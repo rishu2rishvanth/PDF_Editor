@@ -36,6 +36,10 @@ class PDFApp(QMainWindow):
         layout.addWidget(self.thumbnail_list)
         layout.addWidget(self.view)
 
+        self.thumbnail_list.setSelectionMode(
+            QListWidget.SelectionMode.ExtendedSelection
+        )
+
         self.setCentralWidget(container)
 
         # Enable drag reorder
@@ -67,6 +71,8 @@ class PDFApp(QMainWindow):
         apply_crop_action = QAction("✔", self)
         save_action = QAction("💾", self)
         save_as_action = QAction("💾+", self)
+        delete_action = QAction("🗑", self)
+        delete_action.setToolTip("Delete Selected Pages")
 
         toolbar.addAction(open_action)
         toolbar.addAction(rotate_action)
@@ -80,6 +86,7 @@ class PDFApp(QMainWindow):
         toolbar.addSeparator()
         toolbar.addAction(save_action)
         toolbar.addAction(save_as_action)
+        toolbar.addAction(delete_action)
 
         open_action.triggered.connect(self.open_pdf)
         rotate_action.triggered.connect(self.rotate_current_page)
@@ -90,6 +97,7 @@ class PDFApp(QMainWindow):
         apply_crop_action.triggered.connect(self.apply_crop)
         save_action.triggered.connect(self.save_pdf)
         save_as_action.triggered.connect(self.save_as_pdf)
+        delete_action.triggered.connect(self.delete_pages)
 
         self.doc = None
         self.page_index = 0
@@ -287,6 +295,36 @@ class PDFApp(QMainWindow):
         if file_path:
             self.doc.save(file_path)
             self.file_path = file_path
+
+    def delete_pages(self):
+        if not self.doc:
+            return
+
+        selected_items = self.thumbnail_list.selectedItems()
+
+        if not selected_items:
+            return
+
+        # 🔥 Get indices safely
+        indices = sorted(
+            [item.data(Qt.ItemDataRole.UserRole) for item in selected_items],
+            reverse=True  # 🔥 delete from end
+        )
+
+        new_doc = fitz.open()
+
+        for i in range(len(self.doc)):
+            if i not in indices:
+                new_doc.insert_pdf(self.doc, from_page=i, to_page=i)
+
+        self.doc = new_doc
+
+        # 🔥 Fix page index
+        if self.page_index >= len(self.doc):
+            self.page_index = max(0, len(self.doc) - 1)
+
+        self.show_page()
+        self.load_thumbnails()
 
 
 app = QApplication(sys.argv)
