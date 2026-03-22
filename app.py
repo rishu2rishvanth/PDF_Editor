@@ -215,9 +215,11 @@ class PDFApp(QMainWindow):
         src_page = src_doc[page_index]
         pdf_rect = src_page.rect
 
+        rotation = src_page.rotation  # 🔥 get rotation
+
         pixmap_rect = self.pixmap_item.boundingRect()
 
-        # 🔹 Map to pixmap
+        # 🔹 Map UI → pixmap
         x0 = rect.x() - pixmap_rect.x()
         y0 = rect.y() - pixmap_rect.y()
         x1 = rect.right() - pixmap_rect.x()
@@ -235,23 +237,52 @@ class PDFApp(QMainWindow):
         if x1 <= x0 or y1 <= y0:
             return
 
-        # 🔹 Convert to PDF coords
+        # 🔹 Convert to PDF scale
         scale_x = pdf_rect.width / pixmap_rect.width()
         scale_y = pdf_rect.height / pixmap_rect.height()
 
-        crop_rect = fitz.Rect(
-            x0 * scale_x,
-            y0 * scale_y,
-            x1 * scale_x,
-            y1 * scale_y
-        )
+        # 🔥 HANDLE ROTATION CORRECTLY
+        if rotation == 90:
+            crop_rect = fitz.Rect(
+                y0 * scale_y,
+                pdf_rect.width - x1 * scale_x,
+                y1 * scale_y,
+                pdf_rect.width - x0 * scale_x
+            )
+
+        elif rotation == 180:
+            crop_rect = fitz.Rect(
+                pdf_rect.width - x1 * scale_x,
+                pdf_rect.height - y1 * scale_y,
+                pdf_rect.width - x0 * scale_x,
+                pdf_rect.height - y0 * scale_y
+            )
+
+        elif rotation == 270:
+            crop_rect = fitz.Rect(
+                pdf_rect.height - y1 * scale_y,
+                x0 * scale_x,
+                pdf_rect.height - y0 * scale_y,
+                x1 * scale_x
+            )
+
+        else:
+            crop_rect = fitz.Rect(
+                x0 * scale_x,
+                y0 * scale_y,
+                x1 * scale_x,
+                y1 * scale_y
+            )
 
         # 🔥 Create new document
         new_doc = fitz.open()
 
         for i in range(len(src_doc)):
             if i == page_index:
-                new_page = new_doc.new_page(width=crop_rect.width, height=crop_rect.height)
+                new_page = new_doc.new_page(
+                    width=crop_rect.width,
+                    height=crop_rect.height
+                )
 
                 new_page.show_pdf_page(
                     fitz.Rect(0, 0, crop_rect.width, crop_rect.height),
@@ -259,11 +290,14 @@ class PDFApp(QMainWindow):
                     i,
                     clip=crop_rect
                 )
+
+                # 🔥 restore rotation AFTER crop
+                if rotation != 0:
+                    new_page.set_rotation(rotation)
+
             else:
-                # 🔥 Copy other pages unchanged
                 new_doc.insert_pdf(src_doc, from_page=i, to_page=i)
 
-        # Replace document
         self.doc = new_doc
         self.show_page()
         self.load_thumbnails()
