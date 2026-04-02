@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QFileDialog,
     QToolBar, QGraphicsView, QGraphicsScene,
     QListWidget, QListWidgetItem, QHBoxLayout, QWidget,
-    QMessageBox, QDialog, QVBoxLayout, QPushButton
+    QMessageBox, QDialog, QVBoxLayout, QPushButton, QInputDialog
 )
 from PyQt6.QtGui import QPixmap, QImage, QAction, QIcon, QTransform
 from PyQt6.QtCore import Qt, QSize
@@ -139,6 +139,8 @@ class PDFApp(QMainWindow):
         toolbar = QToolBar("Tools")
         self.addToolBar(toolbar)
 
+        self.statusBar().showMessage("Ready")
+
         open_action = QAction("📂", self)
         open_action.setToolTip("Open PDF")
         rotate_action = QAction("⟳", self)
@@ -165,7 +167,11 @@ class PDFApp(QMainWindow):
         save_action = QAction("💾", self)
         save_as_action = QAction("💾+", self)
         save_as_action.setToolTip("Save as")
-        save_action.setVisible(False)
+        save_action.setVisible(True)
+
+        save_action.setShortcut("Ctrl+S")
+        save_as_action.setShortcut("Ctrl+Shift+S")
+        open_action.setShortcut("Ctrl+O")
 
         delete_action = QAction("🗑", self)
         delete_action.setToolTip("Delete")
@@ -230,6 +236,29 @@ class PDFApp(QMainWindow):
         
         image_to_pdf_action.triggered.connect(self.images_to_pdf_mode)
 
+    def get_modified_filename(self, original_path, suffix):
+        base, ext = os.path.splitext(original_path)
+        new_path = f"{base}_{suffix}{ext}"
+
+        counter = 1
+        while os.path.exists(new_path):
+            new_path = f"{base}_{suffix}_{counter}{ext}"
+            counter += 1
+
+        return new_path
+
+    def format_size(self, size_bytes):
+        if size_bytes < 1024:
+            return f"{size_bytes} B"
+        elif size_bytes < 1024 * 1024:
+            return f"{size_bytes / 1024:.1f} KB"
+        else:
+            return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+    def mark_unsaved(self):
+        if self.file_path:
+            self.setWindowTitle(f"PDF Editor * - {os.path.basename(self.file_path)}")
+
     # ---------- THUMBNAILS ----------
     def load_thumbnails(self):
         self.thumbnail_list.clear()
@@ -267,6 +296,8 @@ class PDFApp(QMainWindow):
     def reorder_pages(self, *args):
         if not self.doc or self._reordering:
             return
+
+        self.mark_unsaved()
 
         self._reordering = True
 
@@ -352,6 +383,7 @@ class PDFApp(QMainWindow):
 
         self.show_page()
         self.load_thumbnails()
+        self.setWindowTitle(f"PDF Editor - {os.path.basename(path)}")
 
     def show_page(self):
         if not self.doc:
@@ -375,10 +407,22 @@ class PDFApp(QMainWindow):
         # crop enable/disable
         self.crop_action.setEnabled(page.rotation == 0)
 
+        self.statusBar().showMessage(
+            f"Page {self.page_index + 1} / {len(self.doc)}"
+        )
+
     # ---------- TOOLS ----------
     def rotate_current_page(self):
+        if not self.doc:
+            return
+
+        self.mark_unsaved()
+
         self.undo_manager.push(self.doc)
         rotate_page(self.doc, self.page_index, 90)
+
+        self.statusBar().showMessage("Changes applied (unsaved)", 4000)
+
         self.show_page()
         self.load_thumbnails()
 
@@ -386,11 +430,15 @@ class PDFApp(QMainWindow):
         if not self.doc:
             return
 
+        self.mark_unsaved()
+
         self.undo_manager.push(self.doc)
 
         for i in range(len(self.doc)):
             page = self.doc[i]
             page.set_rotation((page.rotation + 90) % 360)
+
+        self.statusBar().showMessage("Changes applied (unsaved)", 4000)
 
         self.show_page()
         self.load_thumbnails()
@@ -399,10 +447,14 @@ class PDFApp(QMainWindow):
         if not self.doc:
             return
 
+        self.mark_unsaved()
+
         self.undo_manager.push(self.doc)
 
         page = self.doc[self.page_index]
         page.set_rotation(0)
+
+        self.statusBar().showMessage("Changes applied (unsaved)", 4000)
 
         self.show_page()
         self.load_thumbnails()
@@ -442,6 +494,8 @@ class PDFApp(QMainWindow):
         rect = self.crop_tool.get_rect()
         if not rect:
             return
+
+        self.mark_unsaved()
 
         self.undo_manager.push(self.doc)
 
@@ -522,29 +576,46 @@ class PDFApp(QMainWindow):
 
         self.show_page()
 
+        self.statusBar().showMessage("Changes applied (unsaved)", 4000)
+
     # ---------- SAVE ----------
     def save_pdf(self):
         if not self.doc or not self.file_path:
             return
 
-        temp = self.file_path + ".tmp"
         try:
-            self.doc.save(temp)
-            os.replace(temp, self.file_path)
+            # 🔥 Always safe full save
+            temp_path = self.file_path + ".tmp"
+            self.doc.save(temp_path)
+            os.replace(temp_path, self.file_path)
+
+            self.statusBar().showMessage("Saved successfully", 3000)
+
         except Exception as e:
-            print("Save failed:", e)
+            QMessageBox.critical(self, "Save Error", str(e))
+
+        self.setWindowTitle(f"PDF Editor - {os.path.basename(self.file_path)}")
 
     def save_as_pdf(self):
         if not self.doc:
             return
 
-        path, _ = QFileDialog.getSaveFileName(self, "Save As", "", "PDF Files (*.pdf)")
+        default_name = self.get_modified_filename(self.file_path, "modified")
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save As",
+            default_name,
+            "PDF Files (*.pdf)"
+        )
         if path:
             self.doc.save(path)
             self.file_path = path
+            self.setWindowTitle(f"PDF Editor - {os.path.basename(path)}")
 
     # ---------- DELETE ----------
     def delete_pages(self):
+        self.mark_unsaved()
         if not self.doc:
             return
 
@@ -613,35 +684,102 @@ class PDFApp(QMainWindow):
 
         # 🔥 STEP 8: Refresh view
         self.show_page()
+
+        self.statusBar().showMessage("Pages deleted (unsaved)", 3000)
         
     # ---------- UNDO/REDO ----------
     def undo(self):
+        self.mark_unsaved()
         prev = self.undo_manager.undo(self.doc)
         if prev:
             self.doc = prev
             self.page_index = min(self.page_index, len(self.doc)-1)
             self.show_page()
             self.load_thumbnails()
+            self.statusBar().showMessage("Undo", 2000)
 
     def redo(self):
+        self.mark_unsaved()
         nxt = self.undo_manager.redo(self.doc)
         if nxt:
             self.doc = nxt
             self.page_index = min(self.page_index, len(self.doc)-1)
             self.show_page()
             self.load_thumbnails()
+            self.statusBar().showMessage("Redo", 2000)
 
     def compress_mode(self):
         if not self.file_path:
             return
 
+        default_name = self.get_modified_filename(self.file_path, "compressed")
+
         output_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Compressed PDF", "", "PDF Files (*.pdf)"
+            self,
+            "Save Compressed PDF",
+            default_name,
+            "PDF Files (*.pdf)"
         )
 
-        if output_path:
-            compress_pdf(self.file_path, output_path)
-            QMessageBox.information(self, "Done", "PDF Compressed Successfully")
+        if not output_path:
+            return
+
+        # 🔥 Ask DPI
+        dpi, ok = QInputDialog.getInt(
+            self,
+            "Compression DPI",
+            "Enter DPI (lower = smaller file):\n\n"
+            "50–70 → very small\n"
+            "80–120 → balanced\n"
+            "150–200 → high quality",
+            value=200,
+            min=30,
+            max=300
+        )
+
+        if not ok:
+            dpi = 200  # fallback
+
+        # 🔥 Ask Quality
+        quality, ok2 = QInputDialog.getInt(
+            self,
+            "JPEG Quality",
+            "Enter JPEG Quality (lower = more compression):",
+            value=70,
+            min=10,
+            max=95
+        )
+
+        if not ok2:
+            quality = 70
+
+        # 🔥 Get original size
+        original_size = os.path.getsize(self.file_path)
+
+        # 🔥 Compress
+        compress_pdf(self.file_path, output_path, dpi=dpi, quality=quality)
+
+        # 🔥 Get new size
+        new_size = os.path.getsize(output_path)
+
+        # 🔥 Format sizes
+        orig_str = self.format_size(original_size)
+        new_str = self.format_size(new_size)
+
+        reduction = (1 - new_size / original_size) * 100
+
+        # 🔥 Show in status bar
+        self.statusBar().showMessage(
+            f"Compressed: {orig_str} → {new_str}  ({reduction:.1f}% smaller)",
+            5000
+        )
+
+        # Optional popup
+        QMessageBox.information(
+            self,
+            "Done",
+            f"Compressed Successfully\n\n{orig_str} → {new_str}\n\nDPI: {dpi}, Quality: {quality}"
+        )
 
     def merge_mode(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -664,8 +802,13 @@ class PDFApp(QMainWindow):
                 QMessageBox.warning(self, "Error", f"File not found:\n{f}")
                 return
 
+        default_name = "merged_output.pdf"
+
         output_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Merged PDF", "", "PDF Files (*.pdf)"
+            self,
+            "Save Merged PDF",
+            default_name,
+            "PDF Files (*.pdf)"
         )
 
         if not output_path:
@@ -740,6 +883,8 @@ class PDFApp(QMainWindow):
     def move_to_position(self):
         if not self.doc:
             return
+
+        self.mark_unsaved()
 
         from PyQt6.QtWidgets import QInputDialog
 
@@ -823,6 +968,7 @@ class PDFApp(QMainWindow):
 
         # 🔥 STEP 9: Refresh view
         self.show_page()
+        self.statusBar().showMessage("Pages moved (unsaved)", 3000)
 
     def images_to_pdf_mode(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -842,10 +988,12 @@ class PDFApp(QMainWindow):
 
         ordered_files = dialog.get_files()
 
+        default_name = "images_converted.pdf"
+
         output_path, _ = QFileDialog.getSaveFileName(
             self,
             "Save PDF",
-            "",
+            default_name,
             "PDF Files (*.pdf)"
         )
 
